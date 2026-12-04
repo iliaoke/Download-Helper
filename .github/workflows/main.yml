@@ -17,6 +17,11 @@ on:
         required: false
         default: ''
         type: string
+      webdav_dir:
+        description: '123网盘上传目录（可选，如 /下载/电影，不存在会自动创建；留空则上传到根目录）'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -183,7 +188,6 @@ jobs:
           set -euo pipefail
 
           # 使用 Bash 数组传递附件，避免空格、括号等字符造成参数拆分。
-          # Pack 步骤已将方括号等特殊字符替换为下划线。
           shopt -s nullglob
           assets=(out/*)
 
@@ -234,4 +238,130 @@ jobs:
             echo
             echo "- **Release 链接**：$release_url"
             echo "- **文件数量**：${#assets[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload to 123 Pan (WebDAV)
+        shell: bash
+        env:
+          # 优先读取 Secrets，没有则读取 Variables（密码只从 Secrets 读取）
+          WEBDAV_URL: ${{ secrets.WEBDAV_URL || vars.WEBDAV_URL }}
+          WEBDAV_USERNAME: ${{ secrets.WEBDAV_USERNAME || vars.WEBDAV_USERNAME }}
+          WEBDAV_PASSWORD: ${{ secrets.WEBDAV_PASSWORD }}
+          WEBDAV_DIR: ${{ inputs.webdav_dir }}
+          PROGRESS_INTERVAL: 5   # 进度打印间隔（秒）
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${WEBDAV_URL:-}" || -z "${WEBDAV_USERNAME:-}" || -z "${WEBDAV_PASSWORD:-}" ]]; then
+            echo "::error::WebDAV 配置不完整，请设置 WEBDAV_URL、WEBDAV_USERNAME、WEBDAV_PASSWORD"
+            exit 1
+          fi
+
+          # 对路径片段做 URL 编码（支持中文、空格等）
+          urlencode() {
+            python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
+          }
+
+          human() { numfmt --to=iec-i --suffix="${2:-B}" --format='%.2f' "$1"; }
+
+          auth=(-u "${WEBDAV_USERNAME}:${WEBDAV_PASSWORD}")
+          remote="${WEBDAV_URL%/}"
+          display_dir="/"
+
+          # 解析目录；留空则上传到根目录。逐级 MKCOL 创建目录。
+          IFS='/' read -r -a parts <<< "${WEBDAV_DIR:-}"
+          for seg in "${parts[@]}"; do
+            seg="$(printf '%s' "$seg" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            [[ -z "$seg" || "$seg" == "." ]] && continue
+            if [[ "$seg" == ".." ]]; then
+              echo "::error::上传目录不能包含 .."
+              exit 1
+            fi
+
+            remote="$remote/$(urlencode "$seg")"
+            display_dir="${display_dir%/}/$seg"
+
+            code="$(curl -sS -o /dev/null -w '%{http_code}' "${auth[@]}" \
+              --connect-timeout 30 -X MKCOL "$remote/")"
+            case "$code" in
+              201) echo "已创建目录：$display_dir" ;;
+              200|301|405) echo "目录已存在：$display_dir" ;;
+              *) echo "::error::创建目录失败：$display_dir（HTTP $code）"; exit 1 ;;
+            esac
+          done
+
+          shopt -s nullglob
+          assets=(out/*)
+          if (( ${#assets[@]} == 0 )); then
+            echo "::error::out 目录没有可上传的文件"
+            exit 1
+          fi
+
+          # 把 curl 进度条（用 \r 刷新）转换成按间隔输出的日志行
+          progress_filter() {
+            tr '\r' '\n' | awk -v interval="$PROGRESS_INTERVAL" '
+              # curl 进度行：%  Total  %  Recv  %  Xferd  AvgDl  AvgUp  TTotal  TSpent  TLeft  CurSpeed
+              NF >= 12 && $1 ~ /^[0-9]+$/ {
+                now = systime()
+                if (now - last >= interval || $1 == 100) {
+                  printf "  进度 %3s%%  已传 %6s / %-6s  平均 %6s/s  当前 %6s/s  已用 %s  剩余 %s\n",
+                         $5, $6, $2, $8, $12, $10, $11
+                  fflush()
+                  last = now
+                }
+              }'
+          }
+
+          summary_rows=()
+          total_bytes=0
+          total_time=0
+
+          echo "上传到 123网盘目录：$display_dir"
+          for asset in "${assets[@]}"; do
+            name="$(basename "$asset")"
+            size="$(stat -c%s "$asset")"
+            echo "::group::上传 $name（$(human "$size")）"
+
+            result="$(curl -S -o /dev/null "${auth[@]}" \
+              --connect-timeout 30 \
+              --retry 3 --retry-delay 10 --retry-all-errors \
+              -w '%{http_code} %{speed_upload} %{time_total}' \
+              -T "$asset" "$remote/$(urlencode "$name")" \
+              2> >(progress_filter >&2))"
+
+            read -r code speed time_total <<< "$result"
+            speed="${speed%.*}"
+
+            echo "::endgroup::"
+
+            case "$code" in
+              200|201|204)
+                echo "✅ 上传成功：$name  大小 $(human "$size")  用时 ${time_total}s  平均速度 $(human "$speed" B/s)"
+                summary_rows+=("| \`$name\` | $(human "$size") | ${time_total}s | $(human "$speed" B/s) |")
+                total_bytes=$((total_bytes + size))
+                total_time="$(awk -v a="$total_time" -v b="$time_total" 'BEGIN{printf "%.3f", a+b}')"
+                ;;
+              *)
+                echo "::error::上传失败：$name（HTTP $code）"
+                exit 1
+                ;;
+            esac
+          done
+
+          avg_speed="$(awk -v b="$total_bytes" -v t="$total_time" 'BEGIN{ if (t>0) printf "%d", b/t; else print 0 }')"
+          echo "全部上传完成：共 $(human "$total_bytes")，用时 ${total_time}s，总平均速度 $(human "$avg_speed" B/s)"
+
+          {
+            echo
+            echo "### 123网盘 WebDAV 上传完成"
+            echo
+            echo "- **目录**：\`$display_dir\`"
+            echo "- **文件数量**：${#assets[@]}"
+            echo "- **总大小**：$(human "$total_bytes")"
+            echo "- **总用时**：${total_time}s"
+            echo "- **总平均速度**：$(human "$avg_speed" B/s)"
+            echo
+            echo "| 文件名 | 大小 | 用时 | 平均速度 |"
+            echo "| --- | --- | --- | --- |"
+            printf '%s\n' "${summary_rows[@]}"
           } >> "$GITHUB_STEP_SUMMARY"
