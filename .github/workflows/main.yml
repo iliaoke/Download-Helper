@@ -17,8 +17,13 @@ on:
         required: false
         default: ''
         type: string
+      webdav_upload:
+        description: '是否上传到 WebDAV'
+        required: false
+        default: false
+        type: boolean
       webdav_dir:
-        description: '123网盘上传目录（可选，如 /下载/电影，不存在会自动创建；留空则上传到根目录）'
+        description: 'WebDAV 上传目录（可选，如 /下载/电影，不存在会自动创建；留空则上传到根目录）'
         required: false
         default: ''
         type: string
@@ -240,7 +245,8 @@ jobs:
             echo "- **文件数量**：${#assets[@]}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload to 123 Pan (WebDAV)
+      - name: Upload to WebDAV
+        if: ${{ inputs.webdav_upload }}
         shell: bash
         env:
           # 优先读取 Secrets，没有则读取 Variables（密码只从 Secrets 读取）
@@ -316,7 +322,7 @@ jobs:
           total_bytes=0
           total_time=0
 
-          echo "上传到 123网盘目录：$display_dir"
+          echo "上传到 WebDAV 目录：$display_dir"
           for asset in "${assets[@]}"; do
             name="$(basename "$asset")"
             size="$(stat -c%s "$asset")"
@@ -353,7 +359,7 @@ jobs:
 
           {
             echo
-            echo "### 123网盘 WebDAV 上传完成"
+            echo "### WebDAV 上传完成"
             echo
             echo "- **目录**：\`$display_dir\`"
             echo "- **文件数量**：${#assets[@]}"
